@@ -250,6 +250,114 @@ def worker(monkeypatch, request):
     assert obj._zmq_context is None
 
 
+@pytest.mark.parametrize("worker", ["three_layers"], indirect=True)
+def test_destination_arriving_during_forward_starts_writes_before_last_layer(worker):
+    worker.transfer_metadata.group_indices[:] = [0, 0, 0]
+    future = Future()
+    worker._destination_client = Mock(lookup=Mock(return_value=future))
+    remote = remote_metadata()
+    pp = remote.metadata_by_pp_rank[0]
+    pp.layer_names[:] = worker.transfer_metadata.layer_names
+    for name in (
+        "layer_block_sizes",
+        "group_indices",
+        "block_strides",
+        "block_lens",
+        "block_shapes",
+        "block_size_scales",
+        "dcp_sharded",
+        "indexer_replication_sizes",
+    ):
+        values = getattr(pp, name)
+        values[:] = values * 3
+    peer = pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
+    peer.layer_indices[:] = [0, 1, 2]
+    peer.kv_caches_base_addr[:] = [[10000], [20000], [30000]]
+    handshake = Future()
+    handshake.set_result(remote)
+    worker._remote_metadata[("d", "tcp://127.0.0.1:9000")] = handshake
+    meta = MooncakeConnectorMetadata()
+    meta.add_new_push_send_req(
+        "p-request",
+        ([1, 2],),
+        8,
+        0,
+        8,
+        {"transfer_id": "transfer", "destination_url": "http://proxy/v1/allocations/transfer"},
+    )
+    worker.start_load_kv(meta)
+    worker.save_kv_layer("model.layers.0.attn")
+    assert not worker.engine.batch_transfer_sync_write.called
+    future.set_result(dict(target_params(), request_id="transfer"))
+    worker.save_kv_layer("model.layers.1.attn")
+    drive(worker, lambda: worker.engine.batch_transfer_sync_write.call_count == 2)
+    assert "model.layers.2.attn" not in worker._reqs_send_state["transfer"].available_layers
+    assert not worker._send_done.called
+    worker.save_kv_layer("model.layers.2.attn")
+    worker.wait_for_save()
+    wait_for_completions(worker)
+    assert worker.engine.batch_transfer_sync_write.call_count == 3
+    assert worker._send_done.call_args.args[0]["request_id"] == "d-request"
+
+
+@pytest.mark.parametrize("outcome", ["late", "between_chunks", "failed", "foreign", "aborted", "cached"])
+def test_concurrent_destination_preserves_ready_layers_and_block_lifetime(worker, outcome):
+    future = Future()
+    worker._destination_client = Mock(lookup=Mock(return_value=future))
+
+    def chunk(computed, scheduled):
+        meta = MooncakeConnectorMetadata()
+        meta.add_new_push_send_req(
+            "p-request",
+            ([1, 2],),
+            8,
+            computed,
+            scheduled,
+            {"transfer_id": "transfer", "destination_url": "http://proxy/v1/allocations/transfer"},
+        )
+        return meta
+
+    worker.start_load_kv(chunk(0, 4))
+    worker.save_kv_layer("model.layers.0.attn")
+    worker.wait_for_save()
+    assert not worker.engine.batch_transfer_sync_write.called
+    assert worker._reqs_send_state["transfer"].available_layers["model.layers.0.attn"][0] == 4
+    params = dict(target_params(), request_id="transfer")
+    if outcome == "cached":
+        params.update(remote_num_computed_tokens=8, remote_num_external_tokens=0)
+    if outcome == "between_chunks":
+        future.set_result(params)
+        worker.wait_for_save()
+        wait_for_completions(worker)
+    worker.start_load_kv(chunk(4, 4))
+    worker.save_kv_layer("model.layers.0.attn")
+    worker.wait_for_save()
+    terminal = MooncakeConnectorMetadata()
+    terminal.requests_to_send = {"p-request": time.monotonic()}
+    if outcome == "aborted":
+        terminal.push_aborted_requests = {"p-request": {"transfer_id": "transfer"}}
+    worker.start_load_kv(terminal)
+    early_finished = worker.get_transfer_results().finished_sending
+    if outcome != "between_chunks":
+        assert not early_finished
+    if outcome == "failed":
+        future.set_exception(TimeoutError("D allocation timeout"))
+    elif outcome == "foreign":
+        future.set_result(dict(params, request_id="another-transfer"))
+    elif outcome != "between_chunks":
+        future.set_result(params)
+    worker.wait_for_save()
+    wait_for_completions(worker)
+    assert early_finished | worker.get_transfer_results().finished_sending == {"p-request"}
+    if outcome in ("failed", "foreign", "aborted", "cached"):
+        assert not worker.engine.batch_transfer_sync_write.called
+    else:
+        assert worker.engine.batch_transfer_sync_write.called
+    if outcome not in ("failed", "foreign"):
+        assert worker._send_done.call_args.args[0]["request_id"] == "d-request"
+        assert bool(worker._send_done.call_args.args[1]) == (outcome == "aborted")
+
+
 @pytest.mark.parametrize("dcp", [1, 2])
 def test_proxy_destinations_and_two_chunks(worker, monkeypatch, dcp):
     worker.dcp_size = worker.tp_size = dcp

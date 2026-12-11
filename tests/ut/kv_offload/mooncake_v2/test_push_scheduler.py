@@ -238,6 +238,43 @@ def allocate(scheduler, request, blocks=([1], [11])):
     scheduler.update_state_after_alloc(request, SimpleNamespace(get_block_ids=lambda: blocks), 0)
 
 
+@pytest.mark.parametrize("aborted", [False, True])
+def test_concurrent_prefill_retains_blocks_until_worker_completion(producer_scheduler, aborted):
+    scheduler = producer_scheduler
+    request = prefill_request()
+    request.kv_transfer_params = dict(
+        do_remote_decode=True, transfer_id="transfer", destination_url="http://proxy/v1/allocations/transfer"
+    )
+    allocate(scheduler, request)
+    first = scheduler.build_connector_meta(step(request, ([1], [11])))
+    assert first.push_send_requests[request.request_id].request_id == "transfer"
+    assert first.push_send_requests[request.request_id].destination_url.endswith("/transfer")
+    if aborted:
+        request.status = RequestStatus.FINISHED_ABORTED
+    assert scheduler.request_finished(request, ([1], [11])) == (True, None)
+    terminal = scheduler.build_connector_meta(step(request, computed=48, scheduled=0))
+    assert terminal.requests_to_send.keys() == {request.request_id}
+    if aborted:
+        assert terminal.push_aborted_requests == {request.request_id: {"transfer_id": "transfer"}}
+    output = SimpleNamespace(finished_sending={request.request_id})
+    scheduler.update_connector_output(output)
+    assert output.finished_sending == {request.request_id}
+    assert not scheduler._reqs_need_send_layerwise
+
+
+@pytest.mark.parametrize("allocated", [False, True])
+def test_concurrent_abort_before_worker_dispatch_does_not_publish_unknown_state(producer_scheduler, allocated):
+    request = prefill_request()
+    request.kv_transfer_params = dict(
+        do_remote_decode=True, transfer_id="transfer", destination_url="http://proxy/v1/allocations/transfer"
+    )
+    if allocated:
+        allocate(producer_scheduler, request)
+    request.status = RequestStatus.FINISHED_ABORTED
+    assert producer_scheduler.request_finished(request, ([], [])) == (False, None)
+    assert not producer_scheduler._reqs_aborted
+
+
 def test_producer_snapshots_new_and_cached_prefill_chunks(producer_scheduler):
     scheduler = producer_scheduler
     request = prefill_request()
@@ -337,6 +374,53 @@ def test_abort_before_dispatch_preserves_routing_without_pinning_blocks(producer
         remote_engine_id="d",
         remote_worker_addresses=((0, 0, 0, "tcp://127.0.0.1:9001"),),
     )
+
+
+@pytest.mark.parametrize("status", [200, 503])
+def test_destination_lookup_waits_off_scheduler_thread_and_surfaces_errors(metaserver, status):
+    entered = threading.Event()
+    release = asyncio.Event()
+
+    async def handle(request):
+        assert request.method == "GET"
+        entered.set()
+        await asyncio.wait_for(release.wait(), timeout=3)
+        return httpx.Response(status, json={"request_id": "transfer"})
+
+    client = metaserver(handle)
+    try:
+        future = client.lookup("http://proxy/v1/allocations/transfer")
+        assert entered.wait(3)
+        assert not future.done()
+        client._loop.call_soon_threadsafe(release.set)
+        if status == 200:
+            assert future.result(timeout=3) == {"request_id": "transfer"}
+        else:
+            with pytest.raises(httpx.HTTPStatusError):
+                future.result(timeout=3)
+    finally:
+        client._loop.call_soon_threadsafe(release.set)
+        client.shutdown()
+    assert not client._thread.is_alive()
+
+
+def test_concurrent_decode_publishes_transfer_id_and_internal_completion_id(scheduler):
+    scheduler.metaserver_client = Mock()
+    request = SimpleNamespace(
+        request_id="d-internal-id-with-no-fixed-suffix",
+        num_prompt_tokens=16,
+        kv_transfer_params=dict(
+            do_remote_prefill=True,
+            transfer_id="transfer",
+            num_computed_tokens=0,
+            metaserver="http://proxy/v1/metaserver",
+        ),
+    )
+    scheduler.update_state_after_alloc(request, SimpleNamespace(get_block_ids=lambda: ([1], [2])), 16)
+    message = scheduler.metaserver_client.submit.call_args.args[2]
+    assert message["request_id"] == "transfer"
+    assert message["remote_request_id"] == request.request_id
+    assert message["remote_block_ids"] == ((1,), (2,))
 
 
 @pytest.mark.parametrize("external_tokens", [0, 16])
