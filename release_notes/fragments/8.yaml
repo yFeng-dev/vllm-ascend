@@ -1,0 +1,9 @@
+pr: 8
+entries:
+  - category: feature
+    text: >-
+      MooncakeConnectorV2 with use_layerwise=true can use an experimental
+      concurrent P/D proxy, allowing Prefill to compute before Decode allocates
+      KV blocks and start layerwise WRITEs when the destination arrives.
+      The example supports one prompt per request and requires persistent
+      Prefill KV buffers; NPU correctness and performance validation are pending.

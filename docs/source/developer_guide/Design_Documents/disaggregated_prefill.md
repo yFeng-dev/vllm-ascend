@@ -170,6 +170,51 @@ Cancellation/drain recovery for a permanently lost P is not yet
 implemented, so repeated failures can exhaust D's available KV blocks. A failure
 of the shared DONE listener remains fatal.
 
+##### Concurrent P/D dispatch (experimental)
+
+`examples/disaggregated_prefill_v1/concurrent_mooncake_proxy.py` sends the same
+prompt to P and D concurrently. It follows the late-destination approach of
+[vLLM PR #65613](https://github.com/vllm-project/vllm/pull/65613), while reusing
+Ascend's Mooncake V2 cache layouts, NPU events and WRITE completion protocol.
+Keep `MooncakeConnectorV2` and `use_layerwise: true` on both instances; this
+example does not use upstream's `transfer_mode` option or bootstrap service.
+
+```bash
+python examples/disaggregated_prefill_v1/concurrent_mooncake_proxy.py \
+    --host 0.0.0.0 --port 9000 \
+    --advertised-url http://PROXY_HOST:9000 \
+    --prefill-url http://P_HOST:8100 \
+    --decode-url http://D_HOST:8200
+```
+
+Both P and D must reach `--advertised-url`. Each P worker starts a background
+allocation lookup at step entry and immediately proceeds with prefill. D publishes
+its immutable block table to the proxy using the shared transfer ID. P checks
+the lookup non-blockingly at layer hooks and step boundaries, so an address
+arriving during a forward can enable WRITEs within that forward. Layers
+computed before the address arrives retain their readiness and are sent once
+the destination is known. Layers computed afterwards use the normal layerwise
+path. P source blocks remain pinned after prefill completion until each worker
+finishes its WRITEs and completion notifications. A failed allocation lookup
+retires a transfer without issuing WRITEs. D still waits for complete KV from
+all required P workers before decoding.
+
+This initial example supports one P endpoint, one D endpoint, and one prompt
+with `n=best_of=1` per HTTP request, for both completions APIs and streaming or
+non-streaming responses. It does not retry HTTP requests or implement recompute
+replay. Use fixed producer/consumer roles, matching models and tokenization,
+and persistent P cache buffers. KVPP and rotating/reused P buffers are rejected;
+MultiConnector composition is not validated for this concurrent path. P must
+use eager or PIECEWISE execution so layer hooks run. P preemption is unsupported
+and stops scheduling before the next worker step. The proxy forces one output
+token on P and forwards only D's response.
+
+The original layerwise proxy remains available for D-first dispatch and batched
+prompts. This concurrent prototype requires NPU end-to-end validation before
+deployment; no latency improvement is asserted by its CPU tests. Cancellation
+and transport failure retain the underlying connector's completion/timeout
+limitations; cancelling an HTTP task is not proof that remote DMA has drained.
+
 #### Mooncake D2RH Connector
 
 D2RH (device-to-remote-host) splits KV cache transfer into two stages:

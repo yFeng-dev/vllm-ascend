@@ -8,7 +8,7 @@ import time
 from collections.abc import Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import Any
 
@@ -45,6 +45,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     REMOTE_ENGINE_CACHE_MAX_SIZE,
+    MooncakeMetaserverClient,
     SizedDict,
     ensure_zmq_recv,
     ensure_zmq_send,
@@ -278,6 +279,8 @@ class SendReqInfo:
     report_finished_sending: bool = True
     error: str | None = None
     done_executor_address: str | None = None
+    destination_failed: bool = False
+    destination_future: Future | None = None
 
 
 @dataclass
@@ -301,6 +304,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         self._pending_completions: SizedDict = SizedDict(max_size=16000)
         self._reqs_send_state: dict[str, SendReqInfo] = {}
         self._prefilling_request_ids: tuple[str, ...] = ()
+        self._destination_client: MooncakeMetaserverClient | None = None
         self._pending_sends: list[tuple[LayerTransferBatch, Future]] = []
         self._sending_futures: dict[str, list[Future]] = {}
         # Rotating cache entry name -> stage-local layer index.
@@ -380,13 +384,28 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 state = self._reqs_send_state.get(request.request_id)
                 if state is None:
                     state = self._reqs_send_state[request.request_id] = SendReqInfo(local_request_id)
+                    if request.destination_url is not None:
+                        if self._destination_client is None:
+                            self._destination_client = MooncakeMetaserverClient()
+                        state.destination_future = self._destination_client.lookup(request.destination_url)
                 elif state.metadata is not None and state.metadata.num_prompt_tokens != request.num_prompt_tokens:
                     # The final-chunk decision for already available KV may have changed.
                     state.layers_to_send.update(dict.fromkeys(state.available_layers))
+                if not request.remote_engine_id and state.destinations and state.metadata is not None:
+                    request = replace(
+                        state.metadata,
+                        local_block_ids=request.local_block_ids,
+                        num_prompt_tokens=request.num_prompt_tokens,
+                        num_computed_tokens=request.num_computed_tokens,
+                        num_scheduled_tokens=request.num_scheduled_tokens,
+                        num_external_tokens=request.num_external_tokens,
+                    )
+                if not request.remote_engine_id and self._shared_layer_indices:
+                    raise ValueError("Concurrent Mooncake dispatch requires persistent P KV buffers")
                 state.metadata = request
                 for destination in state.destinations.values():
                     destination.block_mapping_cache.clear()
-                if not state.destinations:
+                if not state.destinations and request.remote_engine_id:
                     self._prepare_destinations(state, request)
                 # External hits and offloaded prefixes become ready during forward.
                 if (
@@ -409,6 +428,11 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     state.inference_finished = True
                     state.report_finished_sending = self.delay_free
             for local_request_id, params in metadata.push_aborted_requests.items():
+                if "transfer_id" in params:
+                    state = self._reqs_send_state[params["transfer_id"]]
+                    state.inference_finished = True
+                    state.error = "P request aborted"
+                    continue
                 request_id = params["remote_request_id"]
                 state = self._reqs_send_state.get(request_id)
                 if state is None:
@@ -461,6 +485,23 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     self._result_queue.put(("failed", request_id, None))
                 # Otherwise wait for all P ranks or the receive timeout.
                 # Mark failure before consuming queued DONEs.
+
+    def _resolve_destination(self, state: SendReqInfo) -> None:
+        """Consume a completed allocation lookup without blocking a layer hook."""
+        future = state.destination_future
+        if future is None or not future.done():
+            return
+        state.destination_future = None
+        assert state.metadata is not None
+        try:
+            params = future.result()
+            if params["request_id"] != state.metadata.request_id:
+                raise ValueError("D allocation does not match the requested transfer")
+            state.metadata = state.metadata.with_destination(params)
+            self._prepare_destinations(state, state.metadata)
+        except Exception as error:
+            state.error = str(error) or type(error).__name__
+            state.destination_failed = True
 
     def _get_remote_metadata(self, params: dict[str, Any]) -> MooncakeTransferMetadataGroups:
         path = params["scheduler_address"]
@@ -533,7 +574,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
     def _prepare_destinations(self, state: SendReqInfo, request: PushSendReqMeta) -> None:
         path = make_zmq_path("tcp", request.remote_host, request.remote_port)
         params = dict(
-            request_id=request.request_id,
+            request_id=request.remote_request_id or request.request_id,
             producer_engine_id=self.engine_id,
             producer_rank=[self.pp_rank, self.pcp_rank, self.tp_rank],
             consumer_engine_id=request.remote_engine_id,
@@ -1016,6 +1057,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         now = time.monotonic() if finish_step else 0
         for request_id in request_ids:
             state = self._reqs_send_state[request_id]
+            self._resolve_destination(state)
             # Metadata discovery may have crossed the request's deadline.
             if (
                 finish_step
@@ -1023,7 +1065,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 and now - state.start_time > envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
             ):
                 state.error = "Push transfer timed out"
-            if state.error or state.metadata is None:
+            if state.error or state.metadata is None or not state.destinations:
                 continue
             assert state.consumer_engine_id is not None
             if not (finish_step or force) and state.consumer_engine_id in self._sending_futures:
@@ -1052,7 +1094,11 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                             raise ValueError("D worker endpoints do not match its topology")
                         state.expected_ranks = expected
                     if destination.required_layers is None:
-                        destination.required_layers = self._get_transfer_partitions(remote, rank)
+                        destination.required_layers = (
+                            self._get_transfer_partitions(remote, rank)
+                            if destination.transfer_params["num_external_tokens"]
+                            else {}
+                        )
                     for layer_name in state.layers_to_send:
                         partition = destination.required_layers.get(layer_name)
                         if partition is None:
@@ -1298,9 +1344,13 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         if self.kv_transfer_config.is_kv_producer:
             active_addresses: set[str] = set()
             for request_id, send_state in list(self._reqs_send_state.items()):
-                if send_state.inference_finished and all(
-                    not dest.pending_layers and dest.completion is not None and dest.completion.done()
-                    for dest in send_state.destinations.values()
+                if (
+                    send_state.inference_finished
+                    and (send_state.destinations or send_state.destination_failed)
+                    and all(
+                        not dest.pending_layers and dest.completion is not None and dest.completion.done()
+                        for dest in send_state.destinations.values()
+                    )
                 ):
                     if send_state.report_finished_sending:
                         results.finished_sending.add(send_state.local_request_id)
@@ -1364,6 +1414,12 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
 
     def shutdown(self) -> None:
         self._stop_event.set()
+        if self._destination_client is not None:
+            for state in self._reqs_send_state.values():
+                if state.destination_future is not None:
+                    state.destination_future.cancel()
+            self._destination_client.shutdown()
+            self._destination_client = None
         for thread in (self._decode_listener_thread,):
             if thread is not None:
                 thread.shutdown()

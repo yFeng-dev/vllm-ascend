@@ -85,8 +85,10 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
         if self.kv_transfer_config.is_kv_producer:
             if not params or not params.get("do_remote_decode"):
                 return
-            if params["remote_num_external_tokens"] == 0:
+            if params.get("remote_num_external_tokens") == 0:
                 return
+            if "transfer_id" in params and (not self.delay_free or self.ascend_config.kvpp_config.size > 1):
+                raise ValueError("Concurrent Mooncake dispatch requires delayed free and persistent P KV buffers")
             self._reqs_need_send_layerwise[request.request_id] = (
                 request,
                 tuple(list(group) for group in blocks.get_block_ids()),
@@ -106,7 +108,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 # Health probes complete locally without dispatching P through the proxy.
                 return
             # The proxy matches external IDs; workers retain the full D ID.
-            external_request_id = request.request_id[:-9]
+            external_request_id = params.get("transfer_id", request.request_id[:-9])
             # D may replay the last prompt token. Align the published table's
             # endpoint with the KV range requested from P, excluding that token.
             remote_blocks = self._get_transfer_block_ids(
@@ -137,6 +139,10 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
     def build_connector_meta(self, scheduler_output: "SchedulerOutput") -> MooncakeConnectorMetadata:
         meta = MooncakeConnectorMetadata()
         if self.kv_transfer_config.is_kv_producer:
+            for req_id in scheduler_output.preempted_req_ids:
+                pending = self._reqs_need_send_layerwise.get(req_id)
+                if pending is not None and "transfer_id" in (pending[0].kv_transfer_params or {}):
+                    raise RuntimeError("Concurrent Mooncake dispatch does not support P preemption")
             # TODO: propagate P preemption to workers and retire the old transfer
             # before core reuses its blocks; resumed requests need fresh progress.
             # Updating resumed block IDs alone does not provide that handshake.
@@ -212,13 +218,20 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
         params = request.kv_transfer_params
         if not params or not params.get("do_remote_decode"):
             return False, None
+        if "transfer_id" in params and req_id not in self._reqs_sent_to_worker:
+            self._reqs_need_send_layerwise.pop(req_id, None)
+            return False, None
         normal_finish = request.status in (RequestStatus.FINISHED_LENGTH_CAPPED, RequestStatus.FINISHED_STOPPED)
         if not normal_finish:
             # Notify workers even if cancellation precedes the first dispatch.
-            self._reqs_aborted[req_id] = dict(
-                remote_request_id=params["remote_request_id"],
-                remote_engine_id=params["remote_engine_id"],
-                remote_worker_addresses=tuple(tuple(address) for address in params["remote_worker_addresses"]),
+            self._reqs_aborted[req_id] = (
+                dict(transfer_id=params["transfer_id"])
+                if "transfer_id" in params
+                else dict(
+                    remote_request_id=params["remote_request_id"],
+                    remote_engine_id=params["remote_engine_id"],
+                    remote_worker_addresses=tuple(tuple(address) for address in params["remote_worker_addresses"]),
+                )
             )
         if req_id not in self._reqs_need_send_layerwise:
             return False, None
