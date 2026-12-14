@@ -19,6 +19,7 @@ import math
 import os
 import subprocess
 import sys
+import unittest
 from copy import copy, deepcopy
 from importlib.util import find_spec as real_find_spec
 from statistics import NormalDist
@@ -3121,3 +3122,36 @@ class TestEplbConfig(TestBase):
 
         self.assertEqual(ascend_config.eplb_config, EplbConfig(load_collection_phase="prefill"))
         self.assertEqual(test_vllm_config.additional_config, additional_config)
+
+
+class TestMooncakeBootstrapConfig(unittest.TestCase):
+    def test_port_and_connector_validation(self):
+        self.assertIsNone(AscendConfig().mooncake_bootstrap_port)
+        config = AscendConfig(mooncake_bootstrap_port="8998")
+        self.assertEqual(config.mooncake_bootstrap_port, 8998)
+        for port in (0, 65536, "invalid"):
+            with self.subTest(port=port), self.assertRaises(ValidationError):
+                AscendConfig(mooncake_bootstrap_port=port)
+        for connector, role, layerwise, external, valid in (
+            ("MooncakeConnectorV2", "kv_producer", True, None, True),
+            ("MooncakeConnectorV2", "kv_consumer", True, None, False),
+            ("MooncakeConnectorV2", "kv_both", True, None, False),
+            ("MooncakeConnectorV2", "kv_producer", False, None, False),
+            ("MultiConnector", "kv_producer", True, None, False),
+            ("MooncakeConnectorV2", "kv_producer", True, "host:8998", False),
+        ):
+            with self.subTest(connector=connector, role=role, layerwise=layerwise, external=external):
+                transfer = SimpleNamespace(
+                    kv_connector=connector,
+                    kv_role=role,
+                    get_from_extra_config={
+                        "use_layerwise": layerwise,
+                        "bootstrap_server_address": external,
+                    }.get,
+                )
+                vllm_config = SimpleNamespace(kv_transfer_config=transfer)
+                if valid:
+                    config._check_mooncake_bootstrap_config(vllm_config)
+                else:
+                    with self.assertRaises(ValueError):
+                        config._check_mooncake_bootstrap_config(vllm_config)

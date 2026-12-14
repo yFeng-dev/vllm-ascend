@@ -3,7 +3,7 @@
 """Metadata types for Mooncake KV transfer connectors."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import Any
 
@@ -185,7 +185,7 @@ class PushSendReqMeta:
     are ready immediately; external prefixes and new tokens need layer events.
     """
 
-    # Full D request ID, also used by completion messages.
+    # Stable transfer ID for concurrent dispatch; full D request ID for D-first.
     request_id: str
     local_block_ids: tuple[tuple[int, ...], ...]
     num_prompt_tokens: int
@@ -200,6 +200,21 @@ class PushSendReqMeta:
     remote_worker_addresses: tuple[tuple[int, int, int, str], ...]
     # External prefix adopted on P, distinct from D's requested transfer range.
     num_external_tokens: int = 0
+    remote_request_id: str | None = None
+
+    def with_destination(self, params: dict[str, Any]) -> "PushSendReqMeta":
+        """Attach D's allocation without changing the transfer's stable identity."""
+        return replace(
+            self,
+            remote_request_id=params["remote_request_id"],
+            remote_engine_id=params["remote_engine_id"],
+            remote_host=params["remote_host"],
+            remote_port=params["remote_port"],
+            remote_block_ids=tuple(tuple(group) for group in params["remote_block_ids"]),
+            remote_num_computed_tokens=params["remote_num_computed_tokens"],
+            remote_num_external_tokens=params["remote_num_external_tokens"],
+            remote_worker_addresses=tuple(tuple(worker) for worker in params["remote_worker_addresses"]),
+        )
 
 
 class MooncakeConnectorMetadata(KVConnectorMetadata):
@@ -266,6 +281,23 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         num_external_tokens: int = 0,
     ) -> None:
         """Snapshot one scheduled P chunk for the layerwise worker."""
+        if "transfer_id" in kv_transfer_params:
+            self.push_send_requests[request_id] = PushSendReqMeta(
+                request_id=kv_transfer_params["transfer_id"],
+                local_block_ids=tuple(tuple(group) for group in local_block_ids),
+                num_prompt_tokens=num_prompt_tokens,
+                num_computed_tokens=num_computed_tokens,
+                num_scheduled_tokens=num_scheduled_tokens,
+                num_external_tokens=num_external_tokens,
+                remote_engine_id="",
+                remote_host="",
+                remote_port=0,
+                remote_block_ids=(),
+                remote_num_computed_tokens=0,
+                remote_num_external_tokens=0,
+                remote_worker_addresses=(),
+            )
+            return
         self.push_send_requests[request_id] = PushSendReqMeta(
             request_id=kv_transfer_params["remote_request_id"],
             local_block_ids=tuple(tuple(group) for group in local_block_ids),

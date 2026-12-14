@@ -11,6 +11,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Iterator
+from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -69,7 +70,7 @@ def truncate_request_for_prefill(request, *, hash_block_size: int | None = None,
 
 
 class MooncakeMetaserverClient:
-    """Submit D metadata in the background and surface failures to the scheduler."""
+    """Publish D metadata or look up P destinations on a background event loop."""
 
     def __init__(self) -> None:
         # The metaserver responds after P finishes, not when it accepts D's
@@ -113,6 +114,23 @@ class MooncakeMetaserverClient:
             self._loop.call_soon_threadsafe(self._start_request, request_id, url, message)
         except RuntimeError as error:
             self._results.put((request_id, error, True))
+
+    def lookup(self, url: str) -> Future:
+        """Wait for D allocation without blocking the P worker's model thread."""
+        if self._closed:
+            raise RuntimeError("Mooncake metaserver client is closed")
+        return asyncio.run_coroutine_threadsafe(self._lookup(url), self._loop)
+
+    async def _lookup(self, url: str) -> dict[str, Any]:
+        task = asyncio.current_task()
+        assert task is not None
+        self._tasks.add(task)
+        try:
+            response = await self.client.get(url)
+            response.raise_for_status()
+            return response.json()
+        finally:
+            self._tasks.discard(task)
 
     def _start_request(self, request_id: str, url: str, message: dict[str, Any]) -> None:
         task = self._loop.create_task(self._access_metaserver(url, message))

@@ -175,6 +175,7 @@ def test_push_retains_source_blocks_and_prefix_origin(chosen, num_external_token
         scheduled_cached_reqs=cached,
         scheduled_new_reqs=[SimpleNamespace(req_id="p", num_computed_tokens=32)],
         num_scheduled_tokens={"p": 16},
+        preempted_req_ids=set(),
     )
     meta = scope["build_connector_meta"](scheduler, output).push_send_requests["p"]
     assert meta.num_external_tokens == num_external_tokens

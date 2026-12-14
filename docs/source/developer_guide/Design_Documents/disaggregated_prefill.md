@@ -170,6 +170,58 @@ Cancellation/drain recovery for a permanently lost P is not yet
 implemented, so repeated failures can exhaust D's available KV blocks. A failure
 of the shared DONE listener remains fatal.
 
+##### Concurrent P/D dispatch (experimental)
+
+Use the unmodified [upstream Mooncake router](https://github.com/vllm-project/vllm/blob/main/examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py)
+to send the same prompt to P and D concurrently. This adapts the late-destination
+approach of [vLLM PR #65613](https://github.com/vllm-project/vllm/pull/65613) to
+Ascend's Mooncake V2 cache layouts, NPU events and WRITE completion protocol.
+
+Keep `MooncakeConnectorV2` and `kv_connector_extra_config.use_layerwise: true`
+on both instances, with fixed `kv_producer` and `kv_consumer` roles. Add
+`--additional-config '{"mooncake_bootstrap_port": 8998}'` to **P only** (merge it
+with any existing additional config). This starts a connector-owned bootstrap
+service compatible with upstream discovery. The default `null` disables the
+service and preserves existing D-first deployments. Do not set upstream's
+`transfer_mode` or `bootstrap_server_address` for this Ascend path.
+
+Run the router directly from a vLLM source checkout:
+
+```bash
+python examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py \
+    --host 0.0.0.0 --port 9000 \
+    --prefill http://P_HOST:8100 8998 \
+    --decode http://D_HOST:8200
+```
+
+The router and D must reach P's bootstrap port. Each separate P service needs
+its own available port; pass the same port in P's additional config and the
+router's `--prefill` entry. The upstream router supports repeated P/D endpoints
+and discovers P engine IDs and DP ranks through `/query`. Ascend uses that
+identity to isolate allocation lookups by producer engine and transfer ID.
+
+The router supplies a shared `transfer_id` to P and D and P's bootstrap address
+and engine ID to D. D publishes its immutable block table directly to that
+bootstrap service. P workers look it up in the background while prefill proceeds;
+the router does not relay KV allocations. A destination arriving during a
+forward can enable WRITEs within that forward. Previously computed layers retain
+their readiness until the address arrives. P source blocks stay pinned until
+WRITEs and completion notifications finish; D waits for all required P workers.
+
+Use one prompt with `n=best_of=1` per HTTP request, matching models and
+tokenization, and persistent P cache buffers. KVPP and rotating/reused P buffers
+are rejected; MultiConnector composition is not validated. P must use eager or
+PIECEWISE execution so layer hooks run. P preemption is unsupported and stops
+scheduling before the next worker step. The upstream router forces one output
+token on P and forwards D's response. Its routing, streaming and HTTP failure
+handling are unchanged.
+
+The original Ascend layerwise proxy remains available for D-first dispatch and
+batched prompts. This concurrent path requires NPU end-to-end validation before
+deployment; no latency improvement is asserted by its CPU tests. Cancellation
+and transport failure retain the underlying connector's completion/timeout
+limitations; cancelling an HTTP task is not proof that remote DMA has drained.
+
 #### Mooncake D2RH Connector
 
 D2RH (device-to-remote-host) splits KV cache transfer into two stages:

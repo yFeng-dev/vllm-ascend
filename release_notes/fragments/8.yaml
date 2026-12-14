@@ -1,0 +1,10 @@
+pr: 8
+entries:
+  - category: feature
+    text: >-
+      MooncakeConnectorV2 with use_layerwise=true can use the unmodified upstream
+      Mooncake router for experimental concurrent Prefill/Decode dispatch.
+      Set additional-config mooncake_bootstrap_port on Prefill and pass that port
+      to the router's --prefill option. Prefill computes while Decode allocates KV
+      blocks and starts layerwise WRITEs when the destination arrives.
+      Persistent Prefill KV buffers are required; NPU validation is pending.
