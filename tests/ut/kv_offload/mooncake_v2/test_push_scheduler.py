@@ -64,7 +64,7 @@ def workers():
 def scheduler():
     obj = MooncakePushConnectorScheduler.__new__(MooncakePushConnectorScheduler)
     obj.kv_transfer_config = SimpleNamespace(is_kv_producer=False)
-    obj.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
+    obj.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1), mooncake_bootstrap_port=None)
     obj.engine_id = "d"
     obj.pp_size = obj.pcp_size = obj.tp_size = 2
     obj.dcp_size = 4
@@ -242,13 +242,11 @@ def allocate(scheduler, request, blocks=([1], [11])):
 def test_concurrent_prefill_retains_blocks_until_worker_completion(producer_scheduler, aborted):
     scheduler = producer_scheduler
     request = prefill_request()
-    request.kv_transfer_params = dict(
-        do_remote_decode=True, transfer_id="transfer", destination_url="http://proxy/v1/allocations/transfer"
-    )
+    request.kv_transfer_params = dict(do_remote_decode=True, transfer_id="transfer")
     allocate(scheduler, request)
     first = scheduler.build_connector_meta(step(request, ([1], [11])))
     assert first.push_send_requests[request.request_id].request_id == "transfer"
-    assert first.push_send_requests[request.request_id].destination_url.endswith("/transfer")
+    assert first.push_send_requests[request.request_id].remote_engine_id == ""
     if aborted:
         request.status = RequestStatus.FINISHED_ABORTED
     assert scheduler.request_finished(request, ([1], [11])) == (True, None)
@@ -265,9 +263,7 @@ def test_concurrent_prefill_retains_blocks_until_worker_completion(producer_sche
 @pytest.mark.parametrize("allocated", [False, True])
 def test_concurrent_abort_before_worker_dispatch_does_not_publish_unknown_state(producer_scheduler, allocated):
     request = prefill_request()
-    request.kv_transfer_params = dict(
-        do_remote_decode=True, transfer_id="transfer", destination_url="http://proxy/v1/allocations/transfer"
-    )
+    request.kv_transfer_params = dict(do_remote_decode=True, transfer_id="transfer")
     if allocated:
         allocate(producer_scheduler, request)
     request.status = RequestStatus.FINISHED_ABORTED
@@ -413,10 +409,14 @@ def test_concurrent_decode_publishes_transfer_id_and_internal_completion_id(sche
             do_remote_prefill=True,
             transfer_id="transfer",
             num_computed_tokens=0,
-            metaserver="http://proxy/v1/metaserver",
+            remote_bootstrap_addr="http://prefill:8998",
+            remote_engine_id="p-engine",
         ),
     )
     scheduler.update_state_after_alloc(request, SimpleNamespace(get_block_ids=lambda: ([1], [2])), 16)
+    assert scheduler.metaserver_client.submit.call_args.args[1] == (
+        "http://prefill:8998/ascend/allocations/p-engine/transfer"
+    )
     message = scheduler.metaserver_client.submit.call_args.args[2]
     assert message["request_id"] == "transfer"
     assert message["remote_request_id"] == request.request_id

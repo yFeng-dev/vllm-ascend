@@ -187,7 +187,7 @@ def worker(monkeypatch, request):
             is_kv_producer=True, get_from_extra_config=lambda name, default: default
         )
         self.vllm_config.kv_transfer_config = self.kv_transfer_config
-        self.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
+        self.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1), mooncake_bootstrap_port=None)
         self.kvpp_layer_owners = {}
         layout = getattr(request, "param", None)
         self.transfer_metadata = (
@@ -254,6 +254,7 @@ def worker(monkeypatch, request):
 def test_destination_arriving_during_forward_starts_writes_before_last_layer(worker):
     worker.transfer_metadata.group_indices[:] = [0, 0, 0]
     future = Future()
+    worker._bootstrap_address = "http://prefill:8998"
     worker._destination_client = Mock(lookup=Mock(return_value=future))
     remote = remote_metadata()
     pp = remote.metadata_by_pp_rank[0]
@@ -283,7 +284,7 @@ def test_destination_arriving_during_forward_starts_writes_before_last_layer(wor
         8,
         0,
         8,
-        {"transfer_id": "transfer", "destination_url": "http://proxy/v1/allocations/transfer"},
+        {"transfer_id": "transfer"},
     )
     worker.start_load_kv(meta)
     worker.save_kv_layer("model.layers.0.attn")
@@ -303,6 +304,7 @@ def test_destination_arriving_during_forward_starts_writes_before_last_layer(wor
 @pytest.mark.parametrize("outcome", ["late", "between_chunks", "failed", "foreign", "aborted", "cached"])
 def test_concurrent_destination_preserves_ready_layers_and_block_lifetime(worker, outcome):
     future = Future()
+    worker._bootstrap_address = "http://prefill:8998"
     worker._destination_client = Mock(lookup=Mock(return_value=future))
 
     def chunk(computed, scheduled):
@@ -313,7 +315,7 @@ def test_concurrent_destination_preserves_ready_layers_and_block_lifetime(worker
             8,
             computed,
             scheduled,
-            {"transfer_id": "transfer", "destination_url": "http://proxy/v1/allocations/transfer"},
+            {"transfer_id": "transfer"},
         )
         return meta
 
@@ -949,7 +951,9 @@ def test_kvpp_push_writes_every_decode_replica_and_deduplicates_mtp(monkeypatch)
         self.pcp_size = config.parallel_config.prefill_context_parallel_size
         self.dcp_size = config.parallel_config.decode_context_parallel_size
         self.dcp_rank = 0
-        self.ascend_config = SimpleNamespace(kvpp_config=KVPPConfig.from_vllm_config(config))
+        self.ascend_config = SimpleNamespace(
+            kvpp_config=KVPPConfig.from_vllm_config(config), mooncake_bootstrap_port=None
+        )
         self.kv_transfer_config = SimpleNamespace(
             is_kv_producer=engine_id == "p", get_from_extra_config=lambda name, default: default
         )

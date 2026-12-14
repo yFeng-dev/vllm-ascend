@@ -27,7 +27,7 @@ def test_push_executor_uses_configured_max_workers(monkeypatch, options, expecte
         compilation_config=SimpleNamespace(static_forward_context={}),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="llama")),
     )
-    worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
+    worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1), mooncake_bootstrap_port=None)
     worker.transfer_metadata = SimpleNamespace(
         layer_names=["model.layers.0.attn"], kv_caches_base_addr=[], block_shapes=[], block_strides=[], block_lens=[]
     )

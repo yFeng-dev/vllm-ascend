@@ -172,45 +172,52 @@ of the shared DONE listener remains fatal.
 
 ##### Concurrent P/D dispatch (experimental)
 
-`examples/disaggregated_prefill_v1/concurrent_mooncake_proxy.py` sends the same
-prompt to P and D concurrently. It follows the late-destination approach of
-[vLLM PR #65613](https://github.com/vllm-project/vllm/pull/65613), while reusing
+Use the unmodified [upstream Mooncake router](https://github.com/vllm-project/vllm/blob/main/examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py)
+to send the same prompt to P and D concurrently. This adapts the late-destination
+approach of [vLLM PR #65613](https://github.com/vllm-project/vllm/pull/65613) to
 Ascend's Mooncake V2 cache layouts, NPU events and WRITE completion protocol.
-Keep `MooncakeConnectorV2` and `use_layerwise: true` on both instances; this
-example does not use upstream's `transfer_mode` option or bootstrap service.
+
+Keep `MooncakeConnectorV2` and `kv_connector_extra_config.use_layerwise: true`
+on both instances, with fixed `kv_producer` and `kv_consumer` roles. Add
+`--additional-config '{"mooncake_bootstrap_port": 8998}'` to **P only** (merge it
+with any existing additional config). This starts a connector-owned bootstrap
+service compatible with upstream discovery. The default `null` disables the
+service and preserves existing D-first deployments. Do not set upstream's
+`transfer_mode` or `bootstrap_server_address` for this Ascend path.
+
+Run the router directly from a vLLM source checkout:
 
 ```bash
-python examples/disaggregated_prefill_v1/concurrent_mooncake_proxy.py \
+python examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py \
     --host 0.0.0.0 --port 9000 \
-    --advertised-url http://PROXY_HOST:9000 \
-    --prefill-url http://P_HOST:8100 \
-    --decode-url http://D_HOST:8200
+    --prefill http://P_HOST:8100 8998 \
+    --decode http://D_HOST:8200
 ```
 
-Both P and D must reach `--advertised-url`. Each P worker starts a background
-allocation lookup at step entry and immediately proceeds with prefill. D publishes
-its immutable block table to the proxy using the shared transfer ID. P checks
-the lookup non-blockingly at layer hooks and step boundaries, so an address
-arriving during a forward can enable WRITEs within that forward. Layers
-computed before the address arrives retain their readiness and are sent once
-the destination is known. Layers computed afterwards use the normal layerwise
-path. P source blocks remain pinned after prefill completion until each worker
-finishes its WRITEs and completion notifications. A failed allocation lookup
-retires a transfer without issuing WRITEs. D still waits for complete KV from
-all required P workers before decoding.
+The router and D must reach P's bootstrap port. Each separate P service needs
+its own available port; pass the same port in P's additional config and the
+router's `--prefill` entry. The upstream router supports repeated P/D endpoints
+and discovers P engine IDs and DP ranks through `/query`. Ascend uses that
+identity to isolate allocation lookups by producer engine and transfer ID.
 
-This initial example supports one P endpoint, one D endpoint, and one prompt
-with `n=best_of=1` per HTTP request, for both completions APIs and streaming or
-non-streaming responses. It does not retry HTTP requests or implement recompute
-replay. Use fixed producer/consumer roles, matching models and tokenization,
-and persistent P cache buffers. KVPP and rotating/reused P buffers are rejected;
-MultiConnector composition is not validated for this concurrent path. P must
-use eager or PIECEWISE execution so layer hooks run. P preemption is unsupported
-and stops scheduling before the next worker step. The proxy forces one output
-token on P and forwards only D's response.
+The router supplies a shared `transfer_id` to P and D and P's bootstrap address
+and engine ID to D. D publishes its immutable block table directly to that
+bootstrap service. P workers look it up in the background while prefill proceeds;
+the router does not relay KV allocations. A destination arriving during a
+forward can enable WRITEs within that forward. Previously computed layers retain
+their readiness until the address arrives. P source blocks stay pinned until
+WRITEs and completion notifications finish; D waits for all required P workers.
 
-The original layerwise proxy remains available for D-first dispatch and batched
-prompts. This concurrent prototype requires NPU end-to-end validation before
+Use one prompt with `n=best_of=1` per HTTP request, matching models and
+tokenization, and persistent P cache buffers. KVPP and rotating/reused P buffers
+are rejected; MultiConnector composition is not validated. P must use eager or
+PIECEWISE execution so layer hooks run. P preemption is unsupported and stops
+scheduling before the next worker step. The upstream router forces one output
+token on P and forwards D's response. Its routing, streaming and HTTP failure
+handling are unchanged.
+
+The original Ascend layerwise proxy remains available for D-first dispatch and
+batched prompts. This concurrent path requires NPU end-to-end validation before
 deployment; no latency improvement is asserted by its CPU tests. Cancellation
 and transport failure retain the underlying connector's completion/timeout
 limitations; cancelling an HTTP task is not proof that remote DMA has drained.

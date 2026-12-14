@@ -19,6 +19,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
     MooncakeBaseConnectorScheduler,
     MooncakeMetadataThread,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.bootstrap import allocation_url
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
     MooncakeTransferMetadataGroups,
@@ -51,7 +52,7 @@ class MooncakePushMetadataThread(MooncakeMetadataThread):
 
 
 class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
-    """Publish D allocations through the layerwise proxy; track P sends."""
+    """Publish D allocations through the proxy or P bootstrap; track P sends."""
 
     delay_free = True
 
@@ -134,7 +135,12 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 remote_worker_addresses=self._remote_worker_addresses,
             )
             assert self.metaserver_client is not None
-            self.metaserver_client.submit(request.request_id, params.get("metaserver"), message)
+            destination = params.get("metaserver")
+            if "transfer_id" in params:
+                destination = allocation_url(
+                    params["remote_bootstrap_addr"], params["remote_engine_id"], params["transfer_id"]
+                )
+            self.metaserver_client.submit(request.request_id, destination, message)
 
     def build_connector_meta(self, scheduler_output: "SchedulerOutput") -> MooncakeConnectorMetadata:
         meta = MooncakeConnectorMetadata()

@@ -819,6 +819,8 @@ class AscendConfig:
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
+    mooncake_bootstrap_port: int | None = Field(default=None, ge=1, le=65535)
+    """Enable the upstream Mooncake router's P discovery and allocation service."""
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
     enable_pcp_o_proj_weight_sharding: bool = True
@@ -947,6 +949,7 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        self._check_mooncake_bootstrap_config(vc)
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
@@ -1373,6 +1376,20 @@ class AscendConfig:
                 "Sparse KV offload does not support SFA main-cache quantization (C8, TQ4 or HIF8). "
                 "Sparse LI C8 is supported because the indexer cache remains device-resident."
             )
+
+    def _check_mooncake_bootstrap_config(self, vllm_config: VllmConfig) -> None:
+        if self.mooncake_bootstrap_port is None:
+            return
+        transfer = vllm_config.kv_transfer_config
+        if (
+            transfer is None
+            or transfer.kv_connector != "MooncakeConnectorV2"
+            or transfer.kv_role != "kv_producer"
+            or not transfer.get_from_extra_config("use_layerwise", False)
+        ):
+            raise ValueError("mooncake_bootstrap_port requires a layerwise MooncakeConnectorV2 producer")
+        if transfer.get_from_extra_config("bootstrap_server_address", None) is not None:
+            raise ValueError("mooncake_bootstrap_port cannot use an external bootstrap_server_address")
 
     @classmethod
     def _check_mooncake_c8_kv_cache_quant(cls, vllm_config: VllmConfig) -> None:

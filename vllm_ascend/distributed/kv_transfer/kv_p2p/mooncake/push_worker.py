@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""Layerwise Push: proxy-provided destinations, P WRITE pool and D DONE listener."""
+"""Layerwise Push: destination discovery, P WRITE pool and D DONE listener."""
 
 import queue
 import threading
@@ -38,6 +38,7 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.bootstrap import allocation_url, start_bootstrap
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
     MooncakeTransferMetadataGroups,
@@ -305,6 +306,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         self._reqs_send_state: dict[str, SendReqInfo] = {}
         self._prefilling_request_ids: tuple[str, ...] = ()
         self._destination_client: MooncakeMetaserverClient | None = None
+        self._bootstrap_address: str | None = None
+        self._bootstrap_server = None
         self._pending_sends: list[tuple[LayerTransferBatch, Future]] = []
         self._sending_futures: dict[str, list[Future]] = {}
         # Rotating cache entry name -> stage-local layer index.
@@ -361,6 +364,14 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 initargs=(self._device,),
                 thread_name_prefix="MooncakePushSending",
             )
+            if self.ascend_config.mooncake_bootstrap_port is not None:
+                try:
+                    self._bootstrap_address, self._bootstrap_server = start_bootstrap(
+                        self, self.ascend_config.mooncake_bootstrap_port
+                    )
+                except Exception:
+                    self.shutdown()
+                    raise
             return
         self._decode_listener_thread = MooncakeDecodeListenerThread(self)
         try:
@@ -384,10 +395,14 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 state = self._reqs_send_state.get(request.request_id)
                 if state is None:
                     state = self._reqs_send_state[request.request_id] = SendReqInfo(local_request_id)
-                    if request.destination_url is not None:
+                    if not request.remote_engine_id:
+                        if self._bootstrap_address is None:
+                            raise ValueError("Concurrent Mooncake dispatch requires mooncake_bootstrap_port on P")
                         if self._destination_client is None:
                             self._destination_client = MooncakeMetaserverClient()
-                        state.destination_future = self._destination_client.lookup(request.destination_url)
+                        state.destination_future = self._destination_client.lookup(
+                            allocation_url(self._bootstrap_address, self.engine_id, request.request_id)
+                        )
                 elif state.metadata is not None and state.metadata.num_prompt_tokens != request.num_prompt_tokens:
                     # The final-chunk decision for already available KV may have changed.
                     state.layers_to_send.update(dict.fromkeys(state.available_layers))
@@ -1420,6 +1435,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     state.destination_future.cancel()
             self._destination_client.shutdown()
             self._destination_client = None
+        if self._bootstrap_server is not None:
+            self._bootstrap_server.shutdown()
+            self._bootstrap_server = None
         for thread in (self._decode_listener_thread,):
             if thread is not None:
                 thread.shutdown()

@@ -185,7 +185,7 @@ class PushSendReqMeta:
     are ready immediately; external prefixes and new tokens need layer events.
     """
 
-    # Full D request ID, also used by completion messages.
+    # Stable transfer ID for concurrent dispatch; full D request ID for D-first.
     request_id: str
     local_block_ids: tuple[tuple[int, ...], ...]
     num_prompt_tokens: int
@@ -201,7 +201,6 @@ class PushSendReqMeta:
     # External prefix adopted on P, distinct from D's requested transfer range.
     num_external_tokens: int = 0
     remote_request_id: str | None = None
-    destination_url: str | None = None
 
     def with_destination(self, params: dict[str, Any]) -> "PushSendReqMeta":
         """Attach D's allocation without changing the transfer's stable identity."""
@@ -285,7 +284,6 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         if "transfer_id" in kv_transfer_params:
             self.push_send_requests[request_id] = PushSendReqMeta(
                 request_id=kv_transfer_params["transfer_id"],
-                destination_url=kv_transfer_params["destination_url"],
                 local_block_ids=tuple(tuple(group) for group in local_block_ids),
                 num_prompt_tokens=num_prompt_tokens,
                 num_computed_tokens=num_computed_tokens,
